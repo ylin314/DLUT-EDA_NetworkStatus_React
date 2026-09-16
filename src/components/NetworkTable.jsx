@@ -1,25 +1,23 @@
 import { useState } from "react";
-import { EyeInvisibleOutlined, EyeOutlined } from "@ant-design/icons";
 import { maskAccount, maskIp, maskMac } from "../utils/maskers";
 
 function ValueWithReveal({ value, mask }) {
   const [isVisible, setIsVisible] = useState(false);
   const hasValue = value != null && value !== "" && value !== "-";
 
+  if (!hasValue) return <span className="info-value">-</span>;
+
   return (
-    <span className="info-value-row">
-      {hasValue && (
-        <button
-          className="reveal-btn"
-          onClick={() => setIsVisible((visible) => !visible)}
-          title={isVisible ? "点击以隐藏完整信息" : "点击以显示完整信息"}
-          aria-label={isVisible ? "点击以隐藏完整信息" : "点击以显示完整信息"}
-        >
-          {isVisible ? <EyeOutlined /> : <EyeInvisibleOutlined />}
-        </button>
-      )}
-      <span className="info-value">{hasValue ? (isVisible ? value : mask(value)) : '-'}</span>
-    </span>
+    <button
+      type="button"
+      className={`reveal-value${isVisible ? " is-revealed" : ""}`}
+      onClick={() => setIsVisible((visible) => !visible)}
+      title={isVisible ? "点击以隐藏完整信息" : "点击以显示完整信息"}
+      aria-label={isVisible ? "点击以隐藏完整信息" : "点击以显示完整信息"}
+      aria-pressed={isVisible}
+    >
+      {isVisible ? value : mask(value)}
+    </button>
   );
 }
 

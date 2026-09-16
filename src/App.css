@@ -131,32 +131,35 @@ h2 {
   background-color: #45a049;
 }
 
-.reveal-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  width: 1em;
-  min-width: 0;
-  height: 1rem;
+.reveal-value {
+  display: inline-block;
+  max-width: 100%;
+  min-height: 28px;
   margin: 0;
   padding: 0;
   border: 0;
+  border-radius: 3px;
   background: transparent;
-  font-size: 12px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  text-decoration: underline dotted #7d9182;
+  text-underline-offset: 5px;
   cursor: pointer;
-  transition: color 0.2s ease, border-color 0.2s ease, background 0.2s ease;
 }
 
-.reveal-btn:hover {
-  background: transparent;
+.reveal-value:hover {
+  color: #245a39;
 }
 
-.info-value-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
+.reveal-value:focus-visible {
+  outline: 2px solid #3a7954;
+  outline-offset: 3px;
+}
+
+.reveal-value.is-revealed {
+  text-decoration: none;
 }
 
 .info-value {
