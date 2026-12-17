@@ -29,7 +29,7 @@ function NetworkTable({ data }) {
           <th>登录状态</th>
           <td
             id="onlineStatus"
-            className={data?.onlineStatus === "在线" ? "status-online" : data?.onlineStatus ? "status-offline" : undefined}
+            className={data?.networkState === "online" ? "status-online" : data?.networkState === "unknown" ? "status-unknown" : data?.onlineStatus ? "status-offline" : undefined}
           >
             {data?.onlineStatus || "-"}
           </td>
@@ -42,10 +42,10 @@ function NetworkTable({ data }) {
           <th>姓名</th>
           <td id="name">{data?.result === 1 ? data?.name : '-'}</td>
         </tr>
-        <tr>
+        {/* <tr>
           <th>剩余流量</th>
           <td id="remainingFlow">{data?.result === 1 ? data?.remainingFlow : '-'}</td>
-        </tr>
+        </tr> */}
         <tr>
           <th>账户余额</th>
           <td id="remainingFee">{data?.result === 1 ? data?.remainingFee : '-'}</td>

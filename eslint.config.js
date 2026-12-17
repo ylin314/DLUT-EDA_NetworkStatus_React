@@ -4,7 +4,7 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import reactRefresh from 'eslint-plugin-react-refresh';
 
 export default [
-  { ignores: ['dist'] },
+  { ignores: ['dist', 'playwright-report', 'test-results'] },
   {
     files: ['src/**/*.{js,jsx}'],
     ...js.configs.recommended,
@@ -26,7 +26,7 @@ export default [
     ...reactRefresh.configs.vite,
   },
   {
-    files: ['vite.config.js', 'eslint.config.js', 'test/**/*.js'],
+    files: ['vite.config.js', 'eslint.config.js', 'playwright.config.js', 'test/**/*.js', 'e2e/**/*.js'],
     ...js.configs.recommended,
     languageOptions: {
       ecmaVersion: 'latest',

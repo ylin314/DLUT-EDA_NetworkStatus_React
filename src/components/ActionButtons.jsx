@@ -1,372 +1,185 @@
-import { useEffect, useRef } from "react";
-import { Modal, message } from "antd";
-import {
-  SELF_LOGOUT_URL,
-  buildLoginUrl,
-  buildSelfServiceUrl,
-  fetchDrcomStatus,
-} from "../services/campusNetwork";
+import { useEffect, useRef, useState } from 'react';
+import { Modal } from 'antd';
+import { buildLoginUrl, buildSelfServiceUrl, getClientIp, logoutGateway, resolveCampusLoginUrl } from '../services/campusNetwork';
+import { CampusAuthError, runCampusAuth, waitForGatewayState } from '../services/campusAuth';
+import { assertAuthWindowOpen, closePreparingWindow, navigateAuthWindow, openAuthWindow, resetPanelSession } from '../services/authWindow';
 
-const AUTH_WINDOW_NAME = "dlutCampusAuth";
 const SELF_SSO_URL = buildSelfServiceUrl();
-const LOGOUT_HOP_MS = 600;
-const LOGIN_WAIT_WARNING_MS = 25000;
-const LOGOUT_FAILED_URL = `${import.meta.env.BASE_URL}logout-failed.html`;
-const LOGOUT_CHECK_TIMEOUT_MS = 2500;
-const LOGOUT_CHECK_INTERVAL_MS = 400;
+const PROGRESS = {
+  checking: '正在读取本机网关状态…',
+  disconnecting: '正在向网关提交本机注销…',
+  'verifying-logout': '正在确认本机已下线，网络较慢时会继续检测…',
+  'preparing-login': '正在准备校园网登录…',
+  'clearing-session': '正在清理旧面板会话，完成后自动打开登录页…',
+  'awaiting-login': '登录页已打开，请在认证窗口完成登录。本页会自动检测连接状态。',
+};
 
-function waitUntilLoggedOut(timeoutMs = LOGOUT_CHECK_TIMEOUT_MS, intervalMs = LOGOUT_CHECK_INTERVAL_MS) {
-  const startedAt = Date.now();
-  return new Promise((resolve) => {
-    const tick = () => {
-      fetchDrcomStatus()
-        .then((payload) => {
-          if (payload.result !== 1) {
-            resolve(true);
-            return;
-          }
-          if (Date.now() - startedAt >= timeoutMs) {
-            resolve(false);
-            return;
-          }
-          window.setTimeout(tick, intervalMs);
-        })
-        .catch(() => {
-          if (Date.now() - startedAt >= timeoutMs) {
-            resolve(false);
-            return;
-          }
-          window.setTimeout(tick, intervalMs);
-        });
-    };
-    window.setTimeout(tick, intervalMs);
-  });
-}
-
-function writePreparingPage(win, title, hint) {
-  try {
-    win.document.open();
-    win.document.write(`<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${title}</title>
-  <style>
-    body {
-      font-family: "Microsoft YaHei", sans-serif;
-      text-align: center;
-      padding: 48px 16px;
-      color: #333;
-      background: #f7f9fc;
-    }
-  </style>
-</head>
-<body>
-  <h2>${title}</h2>
-  <p>${hint}</p>
-</body>
-</html>`);
-    win.document.close();
-  } catch {
-    // 部分浏览器会限制对 about:blank 的写入，忽略即可
-  }
-}
-
-function ActionButtons({ data }) {
-  const awaitingLoginRef = useRef(false);
-  const warningTimerRef = useRef(null);
-  const operationControllerRef = useRef(null);
-  const navigationTimersRef = useRef(new Set());
-
-  const clearWarningTimer = () => {
-    if (warningTimerRef.current) {
-      clearTimeout(warningTimerRef.current);
-      warningTimerRef.current = null;
-    }
-  };
-
-  const clearNavigationTimers = () => {
-    navigationTimersRef.current.forEach((timer) => window.clearTimeout(timer));
-    navigationTimersRef.current.clear();
-  };
-
-  const beginOperation = () => {
-    awaitingLoginRef.current = false;
-    clearWarningTimer();
-    operationControllerRef.current?.abort();
-    clearNavigationTimers();
-    const controller = new AbortController();
-    operationControllerRef.current = controller;
-    return controller;
-  };
-
-  useEffect(() => {
-    if (awaitingLoginRef.current && data?.onlineStatus === "在线") {
-      message.success({ content: "校园网已登录", key: "campus-login" });
-      awaitingLoginRef.current = false;
-      clearWarningTimer();
-    }
-  }, [data?.onlineStatus]);
+function ActionButtons({ data, refreshStatus }) {
+  const [operation, setOperation] = useState({ phase: 'idle', intent: 'login', busy: false });
+  const activeOperation = useRef(null);
+  const authContext = useRef(null);
 
   useEffect(() => () => {
-    awaitingLoginRef.current = false;
-    clearWarningTimer();
-    clearNavigationTimers();
-    operationControllerRef.current?.abort();
+    activeOperation.current?.abort();
+    closePreparingWindow(authContext.current);
   }, []);
 
-  const showPopupBlocked = (url) => {
+  const setProgress = (controller, phase) => {
+    if (activeOperation.current !== controller || controller.signal.aborted) return;
+    setOperation((previous) => ({ ...previous, phase, busy: true, message: PROGRESS[phase] }));
+  };
+
+  const finishOperation = (controller, result) => {
+    if (activeOperation.current !== controller || controller.signal.aborted) return;
+    activeOperation.current = null;
+    if (result.outcome === 'already-online') closePreparingWindow(authContext.current);
+    setOperation((previous) => ({
+      ...previous,
+      phase: result.outcome === 'pending' ? 'pending' : 'success',
+      busy: false,
+      message: result.outcome === 'pending'
+        ? `${previous.intent === 'logout' && result.disconnected ? '本机已确认下线，登录页已打开。' : ''}尚未确认校园网连接成功，可继续完成登录，再点击“继续检测”。`
+        : '已连接校园网',
+    }));
+  };
+
+  const failOperation = (controller, error) => {
+    if (activeOperation.current !== controller || controller.signal.aborted) return;
+    activeOperation.current = null;
+    closePreparingWindow(authContext.current);
+    const loginWindowClosed = error?.code === 'WINDOW_CLOSED' && authContext.current?.loginOpened;
+    setOperation((previous) => ({
+      ...previous,
+      phase: loginWindowClosed ? 'pending' : 'error',
+      busy: false,
+      message: loginWindowClosed
+        ? '认证窗口已关闭，暂未确认校园网连接。若已完成登录，可继续检测连接状态。'
+        : error instanceof CampusAuthError ? error.message : '认证流程暂未完成，请检查校园网连接后重试。',
+      popupBlocked: error?.code === 'POPUP_BLOCKED',
+    }));
+  };
+
+  const startAuth = async (intent) => {
+    // This ref closes the gap before React paints the disabled buttons.
+    if (activeOperation.current) return;
+    const controller = new AbortController();
+    activeOperation.current = controller;
+    closePreparingWindow(authContext.current);
+    authContext.current = null;
+    setOperation({ phase: 'checking', intent, busy: true, message: PROGRESS.checking });
+    try {
+      // Opening synchronously in the click handler preserves the user gesture.
+      const context = openAuthWindow();
+      authContext.current = context;
+      const result = await runCampusAuth({
+        intent,
+        signal: controller.signal,
+        readStatus: refreshStatus,
+        logout: logoutGateway,
+        resolveLoginUrl: resolveCampusLoginUrl,
+        resetSession: (options) => resetPanelSession(context, options),
+        openLogin: (url) => {
+          navigateAuthWindow(context, url);
+          context.loginOpened = true;
+        },
+        onProgress: (phase) => setProgress(controller, phase),
+        checkOperation: () => assertAuthWindowOpen(context),
+      });
+      finishOperation(controller, result);
+    } catch (error) {
+      failOperation(controller, error);
+    }
+  };
+
+  const continueChecking = async () => {
+    if (activeOperation.current) return;
+    const controller = new AbortController();
+    activeOperation.current = controller;
+    setProgress(controller, 'awaiting-login');
+    try {
+      const result = await waitForGatewayState({
+        target: 'online', readStatus: refreshStatus, signal: controller.signal, timeoutMs: 120000,
+      });
+      finishOperation(controller, { outcome: result.matched ? 'online' : 'pending' });
+    } catch (error) {
+      failOperation(controller, error);
+    }
+  };
+
+  const cancelOperation = () => {
+    activeOperation.current?.abort();
+    activeOperation.current = null;
+    closePreparingWindow(authContext.current);
+    setOperation((previous) => ({
+      ...previous, busy: false, phase: authContext.current?.loginOpened ? 'pending' : 'cancelled',
+      message: authContext.current?.loginOpened
+        ? '已停止本轮检测，登录窗口仍可使用。完成登录后可继续检测。'
+        : '已停止后续操作。已提交的注销请求可能仍在处理，本机状态以网关检测为准。',
+    }));
+  };
+
+  const openExternal = (url) => {
+    const opened = window.open(url, '_blank');
+    if (opened) {
+      opened.opener = null;
+      return;
+    }
     Modal.warning({
-      title: "弹出窗口被阻止，建议更换Edge或Chrome浏览器",
-      content: (
-        <div>
-          <p>或点击下方链接手动跳转:</p>
-          <a href={url} target="_blank" rel="noopener noreferrer">
-            {url}
-          </a>
-        </div>
-      ),
-      okText: "确定",
+      title: '浏览器阻止了新窗口',
+      content: <a href={url} target="_blank" rel="noopener noreferrer">点击这里继续打开页面</a>,
+      okText: '确定',
     });
   };
 
-  const openWindowWithFallback = (url) => {
-    const newWindow = window.open(url, "_blank");
-    if (!newWindow || newWindow.closed || typeof newWindow.closed === "undefined") {
-      showPopupBlocked(url);
-    }
-  };
+  const handlePay = () => Modal.confirm({
+    title: '充值网费',
+    content: '充值网费时需选择“开发区校区”！',
+    okText: '确定',
+    cancelText: '取消',
+    onOk: () => openExternal('http://ecardpayment.dlut.edu.cn/'),
+  });
 
-  const openAuthWindow = (title, hint) => {
-    const authWindow = window.open("about:blank", AUTH_WINDOW_NAME);
-    if (!authWindow || authWindow.closed || typeof authWindow.closed === "undefined") {
-      return null;
-    }
-    writePreparingPage(authWindow, title, hint);
-    return authWindow;
-  };
-
-  const navigateAuthWindow = (authWindow, url) => {
-    try {
-      authWindow.location.href = url;
-      return true;
-    } catch {
-      const reused = window.open(url, AUTH_WINDOW_NAME);
-      if (!reused || reused.closed || typeof reused.closed === "undefined") {
-        return false;
-      }
-      return true;
-    }
-  };
-
-  const hopAuthWindow = (authWindow, urls, signal) => {
-    if (!authWindow || !urls.length) {
-      return false;
-    }
-    if (!navigateAuthWindow(authWindow, urls[0])) {
-      return false;
-    }
-    urls.slice(1).forEach((url, index) => {
-      const timer = window.setTimeout(() => {
-        navigationTimersRef.current.delete(timer);
-        if (!signal?.aborted) navigateAuthWindow(authWindow, url);
-      }, LOGOUT_HOP_MS * (index + 1));
-      navigationTimersRef.current.add(timer);
-    });
-    return true;
-  };
-
-  const watchLoginResult = () => {
-    awaitingLoginRef.current = true;
-    clearWarningTimer();
-    warningTimerRef.current = window.setTimeout(() => {
-      if (awaitingLoginRef.current) {
-        message.warning({
-          content: "仍未连接校园网，请重新登录",
-          key: "campus-login",
-          duration: 6,
-        });
-      }
-    }, LOGIN_WAIT_WARNING_MS);
-  };
-
-  const openLoginPage = (authWindow, loginUrl) => {
-    message.loading({
-      content: "正在打开登录页…",
-      key: "campus-login",
-      duration: 2,
-    });
-    if (!navigateAuthWindow(authWindow, loginUrl)) {
-      showPopupBlocked(loginUrl);
-      return;
-    }
-    watchLoginResult();
-  };
-
-  const startLoginHop = (authWindow, loginUrl, signal) => {
-    message.loading({
-      content: "正在打开登录页…",
-      key: "campus-login",
-      duration: 2,
-    });
-
-    // 先顶层访问自助服务注销接口，清掉会短路网关登录的旧会话。
-    // 若本来就没有自助服务会话，这里可能返回 500，随后会立刻跳走，用户不会停在错误页。
-    if (!hopAuthWindow(authWindow, [SELF_LOGOUT_URL, loginUrl], signal)) {
-      showPopupBlocked(loginUrl);
-      return;
-    }
-
-    watchLoginResult();
-  };
-
-  const startCampusLogin = () => {
-    const controller = beginOperation();
-    // 必须在点击事件里先打开窗口，后续异步跳转才不容易被拦截
-    const authWindow = openAuthWindow("正在准备校园网登录", "请不要关闭此窗口");
-    if (!authWindow) {
-      const ip = data?.v4ip || data?.v46ip;
-      if (ip) {
-        showPopupBlocked(buildLoginUrl(ip));
-      } else {
-        Modal.warning({
-          title: "弹出窗口被阻止，建议更换Edge或Chrome浏览器",
-          content: "请允许弹出窗口后重新点击「跳转登录」",
-          okText: "确定",
-        });
-      }
-      return;
-    }
-
-    const ip = data?.v4ip || data?.v46ip;
-    if (ip) {
-      startLoginHop(authWindow, buildLoginUrl(ip), controller.signal);
-      return;
-    }
-
-    fetchDrcomStatus({ signal: controller.signal })
-      .then((parsedData) => {
-        if (controller.signal.aborted) return;
-        const resolvedIp = parsedData.v4ip || parsedData.v46ip;
-        if (!resolvedIp) {
-          message.error("获取IP失败: 未连接校园网或代理服务器有问题");
-          authWindow.close();
-          return;
-        }
-        startLoginHop(authWindow, buildLoginUrl(resolvedIp), controller.signal);
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        message.error("获取IP失败: 未连接校园网或代理服务器有问题");
-        console.error("获取IP失败: ", err);
-        authWindow.close();
-      });
-  };
-
-  const showLogoutFailedPage = (authWindow) => {
-    try {
-      authWindow?.close();
-    } catch {
-      // 跨域窗口 close 一般可用；失败时用同名窗口覆盖
-    }
-    const promptWindow = window.open(LOGOUT_FAILED_URL, AUTH_WINDOW_NAME);
-    if (!promptWindow || promptWindow.closed || typeof promptWindow.closed === "undefined") {
-      showPopupBlocked(LOGOUT_FAILED_URL);
-    }
-  };
-
-  const handleLogin = () => {
-    if (data?.onlineStatus === "在线") {
-      Modal.warning({
-        title: "无需登录",
-        content: "已登录校园网",
-        okText: "确定",
-      });
-      return;
-    }
-
-    startCampusLogin();
-  };
-
-  const handleSelfService = () => {
-    if (data?.onlineStatus !== "在线") {
-      Modal.warning({
-        title: "无法访问账户明细",
-        content: "未登录校园网",
-        okText: "确定",
-      });
-      return;
-    }
-
-    openWindowWithFallback(SELF_SSO_URL);
-  };
-
-  const handleLogout = () => {
-    const authWindow = openAuthWindow("正在注销校园网", "请不要关闭此窗口");
-    if (!authWindow) {
-      showPopupBlocked(SELF_LOGOUT_URL);
-      return;
-    }
-
-    if (!navigateAuthWindow(authWindow, SELF_LOGOUT_URL)) {
-      showPopupBlocked(SELF_LOGOUT_URL);
-      return;
-    }
-
-    message.loading({ content: "正在注销…", key: "campus-logout", duration: 2 });
-
-    waitUntilLoggedOut().then((loggedOut) => {
-      if (!loggedOut) {
-        showLogoutFailedPage(authWindow);
-        return;
-      }
-
-      const ip = data?.v4ip || data?.v46ip;
-      if (ip) {
-        openLoginPage(authWindow, buildLoginUrl(ip));
-        return;
-      }
-
-      fetchDrcomStatus()
-        .then((parsedData) => {
-          const resolvedIp = parsedData.v4ip || parsedData.v46ip;
-          if (!resolvedIp) {
-            showPopupBlocked(SELF_SSO_URL);
-            return;
-          }
-          openLoginPage(authWindow, buildLoginUrl(resolvedIp));
-        })
-        .catch(() => {
-          startCampusLogin();
-        });
-    });
-  };
-
-  const handlePay = () => {
-    Modal.confirm({
-      title: "注意",
-      content: (
-        <div>
-          充值网费时需选择“开发区校区”！
-        </div>
-      ),
-      okText: "确定",
-      cancelText: "取消",
-      onOk: () => {
-        const payUrl = "http://ecardpayment.dlut.edu.cn/";
-        openWindowWithFallback(payUrl);
-      },
-    });
-  };
+  const hasConnected = data?.networkState === 'online' && operation.phase === 'pending';
+  const fallbackIp = getClientIp(data);
+  const fallbackUrl = fallbackIp ? buildLoginUrl(fallbackIp) : 'http://172.20.30.1/';
+  const message = hasConnected ? '已连接校园网' : operation.message;
+  const statusKind = hasConnected ? 'success' : operation.phase;
 
   return (
-    <div className="button-container">
-      <button id="loginBtn" onClick={handleLogin}>跳转登录</button>
-      <button id="logoutBtn" onClick={handleLogout}>注销登录</button>
-      <button id="selfServiceBtn" onClick={handleSelfService}>账户明细</button>
-      <button id="payBtn" onClick={handlePay}>网费充值</button>
-    </div>
+    <>
+      <div className="button-container" aria-busy={operation.busy}>
+        <button id="loginBtn" disabled={operation.busy} onClick={() => startAuth('login')}>
+          {operation.busy && operation.intent === 'login' ? '正在处理…' : '跳转登录'}
+        </button>
+        <button id="logoutBtn" disabled={operation.busy} onClick={() => startAuth('logout')}>
+          {operation.busy && operation.intent === 'logout'
+            ? operation.phase === 'awaiting-login' ? '等待登录…' : '正在处理…' : '注销登录'}
+        </button>
+        <button id="selfServiceBtn" onClick={() => openExternal(SELF_SSO_URL)}>账户明细</button>
+        <button id="payBtn" onClick={handlePay}>网费充值</button>
+      </div>
+      {message && (
+        <section className={`auth-progress auth-progress-${statusKind}`} aria-label="校园网认证进度">
+          <p role="status" aria-live="polite">{message}</p>
+          <div className="auth-progress-actions">
+            {operation.busy && (
+              <button type="button" onClick={cancelOperation}>
+                {operation.phase === 'awaiting-login' ? '停止检测' : '取消操作'}
+              </button>
+            )}
+            {!operation.busy && operation.phase === 'pending' && !hasConnected && (
+              <button type="button" onClick={continueChecking}>继续检测</button>
+            )}
+            {!operation.busy && operation.phase === 'error' && (
+              <button type="button" onClick={() => startAuth(operation.intent)}>重新尝试</button>
+            )}
+            {operation.popupBlocked && (
+              <a href={fallbackUrl} target="_blank" rel="noopener noreferrer">手动打开登录页</a>
+            )}
+          </div>
+        </section>
+      )}
+    </>
   );
 }
 
