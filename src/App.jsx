@@ -8,7 +8,7 @@ import { useLayoutEffect } from 'react';
 import './App.css';
 
 function App() {
-  const { data, bannerMessage, dismissBanner } = useNetworkStatus();
+  const { data, loadData, bannerMessage, dismissBanner } = useNetworkStatus();
   const currentBackground = useBackgroundRotation();
 
   // 使用 useLayoutEffect 在 DOM 绘制前设置背景，避免首屏闪烁
@@ -37,7 +37,7 @@ function App() {
         </h2>
         <div className="table-container">
           <NetworkTable data={data} />
-          <ActionButtons data={data} />
+          <ActionButtons data={data} refreshStatus={loadData} />
         </div>
       </div>
 

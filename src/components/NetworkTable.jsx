@@ -29,7 +29,7 @@ function NetworkTable({ data }) {
           <th>登录状态</th>
           <td
             id="onlineStatus"
-            className={data?.onlineStatus === "在线" ? "status-online" : data?.onlineStatus ? "status-offline" : undefined}
+            className={data?.networkState === "online" ? "status-online" : data?.networkState === "unknown" ? "status-unknown" : data?.onlineStatus ? "status-offline" : undefined}
           >
             {data?.onlineStatus || "-"}
           </td>
